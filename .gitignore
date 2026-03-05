@@ -1,0 +1,4 @@
+goscrape
+*.jsonl
+output.jsonl
+.storage/
