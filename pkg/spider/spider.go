@@ -63,21 +63,20 @@ func DefaultSpiderConfig() SpiderConfig {
 
 // Spider is a concurrent web crawler with pause/resume and proxy rotation support.
 type Spider struct {
-	cfg         SpiderConfig
-	fetcher     *fetcher.Fetcher
-	queue       chan *Request
-	items       chan Item
-	visited     sync.Map
-	blocklist   map[string]struct{}
-	pauseCh     chan struct{}
-	resumeCh    chan struct{}
-	paused      atomic.Bool
-	wg          sync.WaitGroup
-	cancelCtx   context.Context
-	cancel      context.CancelFunc
+	cfg          SpiderConfig
+	fetcher      *fetcher.Fetcher
+	queue        chan *Request
+	items        chan Item
+	visited      sync.Map
+	blocklist    map[string]struct{}
+	paused       atomic.Bool
+	workerWg     sync.WaitGroup // tracks running worker goroutines
+	pendingWork  sync.WaitGroup // tracks requests in-queue + in-flight
+	cancelCtx    context.Context
+	cancel       context.CancelFunc
 	totalScraped atomic.Int64
-	mu          sync.Mutex
-	outputFile  *os.File
+	mu           sync.Mutex
+	outputFile   *os.File
 }
 
 // New creates a new Spider with the given configuration.
@@ -95,8 +94,6 @@ func New(cfg SpiderConfig) *Spider {
 		queue:     make(chan *Request, 1000),
 		items:     make(chan Item, 500),
 		blocklist: blocklist,
-		pauseCh:   make(chan struct{}),
-		resumeCh:  make(chan struct{}),
 		cancelCtx: ctx,
 		cancel:    cancel,
 	}
@@ -104,7 +101,7 @@ func New(cfg SpiderConfig) *Spider {
 }
 
 // Start begins crawling from the given URLs, using cb as the default callback.
-// This is a blocking call that returns when crawling is complete.
+// This is a blocking call that returns when crawling is complete or Stop() is called.
 func (s *Spider) Start(startURLs []string, cb func(*fetcher.Response, *Request) ([]*Request, []Item, error)) error {
 	// Open output file if configured
 	if s.cfg.OutputFile != "" {
@@ -122,7 +119,7 @@ func (s *Spider) Start(startURLs []string, cb func(*fetcher.Response, *Request) 
 		concurrency = 8
 	}
 	for i := 0; i < concurrency; i++ {
-		s.wg.Add(1)
+		s.workerWg.Add(1)
 		go s.worker()
 	}
 
@@ -135,14 +132,27 @@ func (s *Spider) Start(startURLs []string, cb func(*fetcher.Response, *Request) 
 		}
 	}()
 
-	// Enqueue start URLs
+	// Add an anchor to pendingWork so the monitor doesn't fire before start URLs are enqueued.
+	s.pendingWork.Add(1)
+
+	// Monitor: when all pending work is done, cancel context to stop workers
+	go func() {
+		s.pendingWork.Wait()
+		s.cancel()
+	}()
+
+	// Enqueue start URLs. Each is pre-counted in pendingWork before sending.
 	for _, u := range startURLs {
 		req := &Request{URL: u, Method: "GET", Callback: cb}
-		s.enqueue(req)
+		s.pendingWork.Add(1)
+		s.enqueueInternal(req)
 	}
 
-	// Wait for all workers to finish, then close items channel
-	s.wg.Wait()
+	// Release the anchor: now the monitor can fire when work reaches 0
+	s.pendingWork.Done()
+
+	// Wait for all workers to finish (they exit when context is cancelled)
+	s.workerWg.Wait()
 	close(s.items)
 	<-writerDone
 
@@ -179,8 +189,10 @@ func (s *Spider) TotalScraped() int64 {
 	return s.totalScraped.Load()
 }
 
-// enqueue adds a request to the queue if it passes dedup and blocklist checks.
-func (s *Spider) enqueue(req *Request) {
+// enqueueInternal sends a pre-counted request to the queue (or discards it).
+// Caller MUST have called pendingWork.Add(1) before calling this.
+// This function calls pendingWork.Done() if the request is rejected or dropped.
+func (s *Spider) enqueueInternal(req *Request) {
 	if req.Method == "" {
 		req.Method = "GET"
 	}
@@ -189,6 +201,7 @@ func (s *Spider) enqueue(req *Request) {
 	if u, err := url.Parse(req.URL); err == nil {
 		if _, blocked := s.blocklist[u.Hostname()]; blocked {
 			log.Printf("[spider] blocked domain: %s", u.Hostname())
+			s.pendingWork.Done()
 			return
 		}
 	}
@@ -196,19 +209,22 @@ func (s *Spider) enqueue(req *Request) {
 	// Dedup check
 	if s.cfg.DedupRequests {
 		if _, loaded := s.visited.LoadOrStore(req.URL, struct{}{}); loaded {
+			s.pendingWork.Done()
 			return
 		}
 	}
 
 	select {
 	case s.queue <- req:
+		// Request accepted into queue; pendingWork remains incremented
 	case <-s.cancelCtx.Done():
+		s.pendingWork.Done()
 	}
 }
 
 // worker processes requests from the queue.
 func (s *Spider) worker() {
-	defer s.wg.Done()
+	defer s.workerWg.Done()
 	for {
 		select {
 		case <-s.cancelCtx.Done():
@@ -221,6 +237,7 @@ func (s *Spider) worker() {
 			for s.paused.Load() {
 				select {
 				case <-s.cancelCtx.Done():
+					s.pendingWork.Done()
 					return
 				case <-time.After(200 * time.Millisecond):
 				}
@@ -236,7 +253,12 @@ func (s *Spider) worker() {
 }
 
 // processRequest fetches a URL and calls its callback.
+// It decrements pendingWork when done (matching the Add(1) done before enqueue).
 func (s *Spider) processRequest(req *Request) {
+	// Pre-add for all new requests BEFORE decrementing current, to prevent
+	// pendingWork from reaching 0 prematurely.
+	// We don't know new requests yet, so defer Done until after callback.
+
 	opts := []fetcher.RequestOption{}
 	if req.Headers != nil {
 		opts = append(opts, fetcher.WithHeaders(req.Headers))
@@ -269,16 +291,19 @@ func (s *Spider) processRequest(req *Request) {
 
 	if err != nil {
 		log.Printf("[spider] failed after %d retries: %s: %v", s.cfg.MaxRetries, req.URL, err)
+		s.pendingWork.Done()
 		return
 	}
 
-	if req.Callback == nil {
-		return
-	}
+	var newRequests []*Request
+	var items []Item
 
-	newRequests, items, cbErr := req.Callback(resp, req)
-	if cbErr != nil {
-		log.Printf("[spider] callback error for %s: %v", req.URL, cbErr)
+	if req.Callback != nil {
+		var cbErr error
+		newRequests, items, cbErr = req.Callback(resp, req)
+		if cbErr != nil {
+			log.Printf("[spider] callback error for %s: %v", req.URL, cbErr)
+		}
 	}
 
 	for _, item := range items {
@@ -286,16 +311,20 @@ func (s *Spider) processRequest(req *Request) {
 		select {
 		case s.items <- item:
 		case <-s.cancelCtx.Done():
+			s.pendingWork.Done()
 			return
 		}
 	}
 
+	// Add to pendingWork for each new request BEFORE decrementing current.
+	// This ensures pendingWork never transiently hits 0 before new work is counted.
+	for range newRequests {
+		s.pendingWork.Add(1)
+	}
+	s.pendingWork.Done() // done with current request
+
 	for _, newReq := range newRequests {
-		s.wg.Add(1)
-		go func(r *Request) {
-			defer s.wg.Done()
-			s.enqueue(r)
-		}(newReq)
+		go s.enqueueInternal(newReq)
 	}
 }
 

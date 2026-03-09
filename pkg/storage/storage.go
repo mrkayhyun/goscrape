@@ -111,6 +111,9 @@ func (f *FileStorage) load() error {
 	if err != nil {
 		return fmt.Errorf("read storage file: %w", err)
 	}
+	if len(data) == 0 {
+		return nil
+	}
 	return json.Unmarshal(data, &f.data)
 }
 
